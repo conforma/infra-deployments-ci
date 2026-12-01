@@ -32,7 +32,7 @@
 #
 # Environment:
 #   BUNDLE_DIGESTS - Optional JSON object mapping bundle URLs to digest-pinned
-#                    references (e.g. from resolve-tested-digests.sh)
+#                    references
 
 set -euo pipefail
 
