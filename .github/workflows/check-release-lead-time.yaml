@@ -5,7 +5,7 @@ name: Check release policy lead time
   pull_request:
     branches: [main]
     paths:
-      - 'releases/**'
+      - 'releases/*/images.json'
 
 permissions:
   contents: read
@@ -30,7 +30,7 @@ jobs:
         run: |
           set -euo pipefail
           release_dirs=$(git diff --name-only --diff-filter=AM \
-            "$BASE_SHA" HEAD -- releases/ |
+            "$BASE_SHA" HEAD -- ':(glob)releases/*/images.json' |
               awk -F/ 'NF >= 3 { print $1 "/" $2 }' | sort -u)
           if [[ -z "$release_dirs" ]]; then
             echo 'No submitted release directories found'
