@@ -331,6 +331,7 @@ if [[ ${#POLICY_IMAGES[@]} -gt 1 ]]; then
     done
     echo ""
     echo "</details>"
+    echo ""
 fi
 
 echo "" >&2

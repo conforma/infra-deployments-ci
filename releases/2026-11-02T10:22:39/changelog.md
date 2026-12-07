@@ -118,6 +118,7 @@ Source commits: [`f46a8040..5f59d023`](https://github.com/conforma/cli/compare/f
 - **[Build task has build type label (v2)](https://conforma.dev/docs/policy/packages/build_task_build_labels.html#build_labels__build_type_label_set_v2)** — Confirm the build task definition has the required build type label.<br>Effective: 2027-01-11 · Collections: redhat_security
 
 </details>
+
 ## Policy Behavior Changes
 
 - Current CLI: `quay.io/conforma/cli:konflux`
