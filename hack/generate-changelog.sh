@@ -15,33 +15,25 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# Generates a release changelog comparing :latest (to be promoted) against
-# :konflux (current production) for all Conforma images.
-#
-# By default creates a release directory at releases/<YYYY-MM-DDTHH:MM:SS>/
-# containing changelog.md and images.json (machine-readable image inputs
-# for the release workflow).
-#
-# Pass a directory argument to write elsewhere, or "-" to write the
-# changelog to stdout (images.json is skipped in this mode).
-#
-# Usage:
-#   ./hack/generate-changelog.sh                  # → releases/2026-06-30T14:30:00/
-#   ./hack/generate-changelog.sh path/output/     # → path/output/
-#   ./hack/generate-changelog.sh -                # → stdout (changelog only)
-#
-# Dependencies:
-#   crane, gh, jq, go, git
-#
-# Output:
-#   <release-dir>/changelog.md  — human-readable release notes
-#   <release-dir>/images.json   — machine-readable image list for the workflow
+# Compare a pinned candidate against :konflux. Only --prepare stages a bundle.
+# Usage: generate-changelog.sh [<preview-dir>|-] | --prepare <new-release-dir>
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+# Three modes: "--prepare <new-release-dir>" stages a release bundle and
+# writes a publishable manifest; a directory argument (or none) renders a
+# preview there; "-" writes the changelog to stdout. Previews never write
+# to Quay; only --prepare pushes, and only under a retention tag.
+prepare=false
+if [[ ${1:-} == --prepare ]]; then
+    [[ $# == 2 && -n $2 && $2 != - ]] || { echo 'Usage: --prepare <new-release-dir>' >&2; exit 1; }
+    prepare=true
+    shift
+fi
+[[ $# -le 1 ]] || { echo 'Expected one output directory' >&2; exit 1; }
 RELEASE_DIR="${1:-${REPO_ROOT}/releases/$(date -u +%Y-%m-%dT%H:%M:%S)}"
 
 TMPDIR_BASE=$(mktemp -d)
@@ -53,41 +45,22 @@ POLICY_BEHAVIOR_FILE="${TMPDIR_BASE}/policy-behavior.md"
 # Images to include in the changelog
 # ---------------------------------------------------------------------------
 
-# Policy images and their enterprise-contract mirrors. Each entry is
-# "conforma_repo|ec_mirror_repo". The mirror list ends up in images.json
-# so the release workflow can tag both namespaces.
-POLICY_IMAGE_ENTRIES=(
-    "quay.io/conforma/release-policy|quay.io/enterprise-contract/ec-release-policy"
-    "quay.io/conforma/task-policy|quay.io/enterprise-contract/ec-task-policy"
-    "quay.io/conforma/build-task-policy|quay.io/enterprise-contract/ec-build_task-policy"
-)
-
-POLICY_IMAGES=()
-for entry in "${POLICY_IMAGE_ENTRIES[@]}"; do
-    POLICY_IMAGES+=("${entry%%|*}")
-done
-
-COMPONENT_IMAGES=(
-    quay.io/conforma/cli
-    quay.io/conforma/tekton-task
-)
-
 COMMIT_LOG_SOURCES=(
     # image_repo|github_org/repo
     "quay.io/conforma/release-policy|conforma/policy"
     "quay.io/conforma/cli|conforma/cli"
 )
 
-ALL_IMAGES=(
-    "${POLICY_IMAGES[@]}"
-    "${COMPONENT_IMAGES[@]}"
-)
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
-# get_revision extracts org.opencontainers.image.revision from an image tag.
+# The image@digest for one repository, read from the snapshot manifest.
+candidate_ref() {
+    jq -er -L "$SCRIPT_DIR" --arg image "$1" 'include "release-images"; pinned($image)' "$CANDIDATE_IMAGES_FILE"
+}
+
+# get_revision extracts org.opencontainers.image.revision from an image ref.
 # Handles both single manifests and multi-arch indexes (picks linux/amd64).
 get_revision() {
     local image="$1"
@@ -156,11 +129,12 @@ render_rule_diff() {
     local name="${image##*/}"
 
     echo "  diffing ${name}..." >&2
+    # Compare the :konflux baseline against the pinned candidate digest.
     local diff_json
     diff_json=$(cd "${REPO_ROOT}/hack/policy-rule-diff" && go run . \
         -bundle -json \
         -doc-base-url "https://conforma.dev/docs/policy/packages" \
-        "${image}:konflux" "${image}:latest" 2>/dev/null)
+        "${image}:konflux" "$(candidate_ref "$image")" 2>/dev/null)
 
     local added removed
     added=$(echo "$diff_json" | jq '.added | length')
@@ -203,69 +177,109 @@ render_rule_diff() {
     fi
 }
 
+# Resolve one tag to a digest and check its shape. Every candidate input
+# enters the manifest through here, so a failed lookup or a malformed
+# digest fails the run instead of writing a bad row.
+resolve_digest() {
+    local digest
+    echo "  resolving $1..." >&2
+    digest=$(crane digest "$1") || return 1
+    [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Invalid digest for $1: $digest" >&2; return 1; }
+    echo "$digest"
+}
+
+# Snapshot step: resolve every :latest once, up front, into a private
+# file. Every section below renders from this file, so a tag moving
+# mid-run (the #261 defect) can no longer make the changelog disagree
+# with images.json.
 write_candidate_images() {
-    local output_file="$1"
-    local images_json='{"policy":[],"components":[]}'
-    local entry image mirror digest
-
-    for entry in "${POLICY_IMAGE_ENTRIES[@]}"; do
-        IFS='|' read -r image mirror <<< "$entry"
-        echo "  resolving ${image}:latest..." >&2
-        if ! digest=$(crane digest "${image}:latest" 2>/dev/null); then
-            echo "ERROR: Failed to resolve ${image}:latest" >&2
-            return 1
-        fi
-        if [[ ! "$digest" =~ ^sha256:[0-9a-fA-F]{64}$ ]]; then
-            echo "ERROR: crane returned an invalid digest for ${image}:latest: ${digest}" >&2
-            return 1
-        fi
-        images_json=$(jq --arg img "$image" --arg dig "$digest" --arg mir "$mirror" \
-            '.policy += [{"image": $img, "digest": $dig, "mirrors": [$mir]}]' <<< "$images_json")
-    done
-
-    for image in "${COMPONENT_IMAGES[@]}"; do
-        echo "  resolving ${image}:latest..." >&2
-        if ! digest=$(crane digest "${image}:latest" 2>/dev/null); then
-            echo "ERROR: Failed to resolve ${image}:latest" >&2
-            return 1
-        fi
-        if [[ ! "$digest" =~ ^sha256:[0-9a-fA-F]{64}$ ]]; then
-            echo "ERROR: crane returned an invalid digest for ${image}:latest: ${digest}" >&2
-            return 1
-        fi
+    local images_json image digest
+    # Start from the destination allowlist in release-images.jq, then fill
+    # in each digest from the registry.
+    images_json=$(jq -n -L "$SCRIPT_DIR" 'include "release-images"; repositories')
+    while IFS= read -r image; do
+        digest=$(resolve_digest "${image}:latest")
         images_json=$(jq --arg img "$image" --arg dig "$digest" \
-            '.components += [{"image": $img, "digest": $dig}]' <<< "$images_json")
-    done
+            '((.policy[], .components[]) | select(.image == $img)).digest = $dig' <<< "$images_json")
+    done < <(jq -r '.policy[], .components[] | .image' <<< "$images_json")
+    printf '%s\n' "$images_json" > "$1"
+}
 
-    echo "$images_json" | jq . > "$output_file"
+# Stage the finished bundle locally, before human review:
+#   1. read the source refs and the selected CLI and policy from the
+#      snapshot, all by digest;
+#   2. extract the definitions and pin them (CLI image, policy default,
+#      Git-resolved StepAction revision);
+#   3. push the definitions under a unique retention tag, never :konflux;
+#   4. read the finished digest back from the registry;
+#   5. record that digest in the tekton-task row, keeping the source refs
+#      under builtFrom for review.
+prepare_bundle() {
+    local catalog="$TMPDIR_BASE/catalog" actions=quay.io/conforma/step-actions
+    local repo tasks cli policy retention digest file
+    local files=()
+    # Source refs by digest: the task bundle and StepActions the snapshot
+    # selected, plus the CLI and release policy rows.
+    tasks=$(jq -er -L "$SCRIPT_DIR" 'include "release-images"; pinned(bundle_repo)' "$CANDIDATE_IMAGES_FILE")
+    repo=${tasks%@*}
+    actions="$actions@$(resolve_digest "$actions:snapshot")"
+    cli=$(candidate_ref quay.io/conforma/cli)
+    policy=$(candidate_ref quay.io/conforma/release-policy)
+    # Extract the definitions from those exact digests...
+    "$SCRIPT_DIR/extract-bundle-resources.sh" "$tasks" "$catalog" task tasks
+    "$SCRIPT_DIR/extract-bundle-resources.sh" "$actions" "$catalog" stepaction stepactions
+    # ...then pin the CLI, policy default and StepAction revision inside them.
+    "$SCRIPT_DIR/release-bundle-pins.sh" prepare "$catalog" "$cli" "$policy"
+    for file in "$catalog"/*/*/*/*.yaml; do files+=(-f "$file"); done
+    # A unique tag per attempt; the run- prefix matches the orphan-cleanup
+    # convention. :konflux moves only in CI, after acceptance.
+    retention="$repo:run-$(date -u +%F)-$(openssl rand -hex 16)"
+    tkn bundle push "$retention" "${files[@]}"
+    # The registry, not tkn's output, is the authority on what was pushed.
+    digest=$(resolve_digest "$retention")
+    # Finish the manifest: the tekton-task row now names the finished
+    # bundle, with builtFrom recording its pinned sources.
+    jq --arg repo "$repo" --arg digest "$digest" --arg tasks "$tasks" --arg actions "$actions" '
+        (.components[] | select(.image == $repo)) += {digest:$digest, builtFrom:{tasks:$tasks, stepActions:$actions}}' \
+        "$CANDIDATE_IMAGES_FILE" > "$TMPDIR_BASE/final.json"
+    mv "$TMPDIR_BASE/final.json" "$CANDIDATE_IMAGES_FILE"
 }
 
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
-if [[ "$RELEASE_DIR" != "-" ]]; then
-    mkdir -p "$RELEASE_DIR"
-    exec 1>"${RELEASE_DIR}/changelog.md"
+if $prepare; then
+    mkdir -p -- "$(dirname "$RELEASE_DIR")"
+    # A release directory must be new, so a retry can never silently
+    # replace an earlier candidate that is already under review.
+    mkdir -- "$RELEASE_DIR"
+elif [[ $RELEASE_DIR != - ]]; then
+    mkdir -p -- "$RELEASE_DIR"
+    # Previews may reuse a directory but never replace an existing manifest.
+    [[ ! -e $RELEASE_DIR/images.json ]] || { echo "Refusing to overwrite $RELEASE_DIR/images.json" >&2; exit 1; }
 fi
-
+write_candidate_images "$CANDIDATE_IMAGES_FILE"
+# Stage before publishing: if the push or any pin fails here, images.json
+# is never copied into the release directory, so nothing is left to submit.
+if $prepare; then prepare_bundle >&2; fi
+if [[ $RELEASE_DIR != - ]]; then
+    cp "$CANDIDATE_IMAGES_FILE" "$RELEASE_DIR/images.json"
+    exec 1>"$RELEASE_DIR/changelog.md"
+fi
 echo "Generating changelog..." >&2
 
-# --- Section 1: Image digests ---
+# --- Section 1: Image digests (read from the snapshot, never re-resolved) ---
 
 echo "# Konflux Policy Release"
+if ! $prepare; then echo '> Preview only. No release bundle was staged.'; fi
 echo ""
 echo "> Conforma policy update for Red Hat's Konflux deployment."
 echo ""
 echo "## Images"
 echo ""
 
-for image in "${ALL_IMAGES[@]}"; do
-    echo "  resolving ${image}:latest..." >&2
-    digest=$(crane digest "${image}:latest" 2>/dev/null)
-    local_name="${image##*/}"
-    echo "- **${local_name}** — \`${digest}\`"
-done
+jq -r '.policy[], .components[] | "- **\(.image | split("/") | last)** — `\(.digest)`"' "$CANDIDATE_IMAGES_FILE"
 
 # --- Section 2: Commit logs ---
 
@@ -279,8 +293,9 @@ for entry in "${COMMIT_LOG_SOURCES[@]}"; do
     echo "Processing ${github_repo}..." >&2
 
     echo "  fetching revisions..." >&2
+    # Baseline from :konflux; candidate side from the snapshot digest.
     konflux_rev=$(get_revision "${image_repo}:konflux")
-    latest_rev=$(get_revision "${image_repo}:latest")
+    latest_rev=$(get_revision "$(candidate_ref "$image_repo")")
 
     echo "  konflux: ${konflux_rev}" >&2
     echo "  latest:  ${latest_rev}" >&2
@@ -318,33 +333,23 @@ echo ""
 echo "## Policy Rule Changes"
 
 # Render release-policy first (primary focus)
-render_rule_diff "${POLICY_IMAGES[0]}"
+render_rule_diff quay.io/conforma/release-policy
 
-# Render remaining policies in a collapsible section
-if [[ ${#POLICY_IMAGES[@]} -gt 1 ]]; then
-    echo ""
-    echo "<details>"
-    echo "<summary>Task and build policy changes</summary>"
-    echo ""
-    for image in "${POLICY_IMAGES[@]:1}"; do
-        render_rule_diff "$image"
-    done
-    echo ""
-    echo "</details>"
-    echo ""
-fi
-
-echo "" >&2
-
-if [[ "$RELEASE_DIR" != "-" ]]; then
-    echo "Writing images.json..." >&2
-    CANDIDATE_IMAGES_FILE="${RELEASE_DIR}/images.json"
-fi
-
-write_candidate_images "$CANDIDATE_IMAGES_FILE"
+echo ""
+echo "<details>"
+echo "<summary>Task and build policy changes</summary>"
+echo ""
+while IFS= read -r image; do
+    render_rule_diff "$image"
+done < <(jq -r '.policy[].image | select(. != "quay.io/conforma/release-policy")' "$CANDIDATE_IMAGES_FILE")
+echo ""
+echo "</details>"
+echo ""
 
 echo "" >&2
 echo "Comparing policy behavior..." >&2
+# The comparison reads the same snapshot manifest. If it fails, the release
+# files stay on disk for diagnosis; the docs warn not to submit them as-is.
 if ! "${SCRIPT_DIR}/policy-behavior/compare-policy-behavior.sh" \
     --report "$POLICY_BEHAVIOR_FILE" \
     "$CANDIDATE_IMAGES_FILE" > /dev/null; then
@@ -354,6 +359,8 @@ fi
 cat "$POLICY_BEHAVIOR_FILE"
 
 if [[ "$RELEASE_DIR" != "-" ]]; then
-    echo "Release written to ${RELEASE_DIR}/" >&2
+    label=Preview
+    if $prepare; then label=Release; fi
+    echo "$label written to ${RELEASE_DIR}/" >&2
 fi
 echo "Done." >&2

@@ -4,7 +4,7 @@
 
 A Conforma release updates the tools Konflux uses to verify application images. An [integration pipeline][integration-verify] can check a team's images after a build, and a [managed release pipeline][managed-pipeline] can check the same images again before they ship. In both cases, a Tekton task runs the Conforma command-line tool (CLI) against the policy configured for that workload.
 
-**The default integration test follows a bundle tag. Managed releases pin a Git commit.** The [publication workflow][publish-code] publishes CLI and policy images to Quay and delivers the task definitions as both a Quay bundle and YAML files in Git. As soon as the workflow [moves the bundle's `:konflux` tag][example-bundle-step], a new integration run can use the release. The digest identifies the exact bundle that ran. Managed releases adopt the new task commit separately, so the two pipelines can check the same snapshot with different Conforma versions.
+**The default integration test follows a bundle tag. Managed releases pin a Git commit.** The [publication workflow][publish-code] publishes CLI and policy images to Quay and delivers the task definitions as both a Quay bundle and YAML files in Git. As soon as the workflow moves the bundle's `:konflux` tag, a new integration run can use the release. The digest identifies the exact bundle that ran. Managed releases adopt the new task commit separately, so the two pipelines can check the same snapshot with different Conforma versions.
 
 ## Lifecycle Flow
 
@@ -12,9 +12,9 @@ Merging the proposal starts publication. The two consumer paths are independent:
 
 ```text
 Release PR merges to main in conforma/infra-deployments-ci
-  -> konflux-policy: run acceptance tests, tag CLI and policies, prepare tasks
+  -> konflux-policy: test the staged bundle and release policy, tag reviewed digests
       |
-      +-- Quay: tag the rebuilt task bundle :konflux
+      +-- Quay: tag the tested task bundle :konflux
       |   -> new integration run loads the pipeline from conforma/tekton-catalog on main
       |   -> compare the bundle digest its tasks resolved with the published digest
       |
@@ -43,33 +43,33 @@ Release PR merges to main in conforma/infra-deployments-ci
 1. **Generate the proposal.** From the root of `conforma/infra-deployments-ci`, with the [generator tools and registry access][setup] in place, run:
 
    ```bash
-   ./hack/generate-changelog.sh
+   ./hack/generate-changelog.sh --prepare "releases/$(date -u +%Y-%m-%dT%H:%M:%S)"
    ```
 
 2. **Review `changelog.md`** in the new `releases/<UTC-timestamp>/` directory. Check the source PRs, added and removed rules, affected collections and effective dates. Read the behavior report: it compares the current CLI and policy with the candidate pair using the same Golden container and RPM image digests and evaluation time. Account for any change in warnings or violations in the proposal.
-3. **Review `images.json`.** Match its candidate digests to the changelog and check each policy's mirror destinations. The `policy` entries select the images to promote. The `components` entries record the CLI and bundle candidates seen during generation.
+3. **Review `images.json`.** Match its candidate digests to the changelog and check each policy's mirror destinations. Every `policy` and `components` row names an `image@digest` to promote. The `tekton-task` digest is the bundle staged locally with the selected CLI and release policy. Its `builtFrom` fields identify the sources, not destinations.
 4. **Open and merge the release PR.** Include both files in **one new release directory** in a PR to `main`, as in [#261][proposal]. Confirm the [lead-time check][lead-time] and required reviews pass, then merge one release directory per push.
 
    **Note:** Each newly added rule needs an RFC 3339 `effective_on` [at least 56 days][lead-time-window] after the lead-time check runs. Existing rules are exempt.
 
 ### 2. Verify publication and record what shipped
 
-**Do this for every full release.** Record two values the proposal cannot supply: the digest of the **rebuilt task bundle** for integration, and the **task-catalog commit** for managed releases. Capture them while the tags and branch still identify this run. Record the CLI and policy digests alongside them so a workload owner can later check what ran, or recover a known-good version.
+**Do this for every full release.** Compare the registry tags to the reviewed manifest while they still identify this run. Record the task-catalog commit for managed releases alongside the bundle, CLI and policy digests.
 
-For example, the manifest in #261 listed [`a0cb6fc…`][manifest-cli] as the candidate CLI digest. The task published by that run uses [`975ec70…`][task-cli] for its CLI image. The workflow takes the CLI from the input task bundle; copying the candidate digest into the handoff would have sent reviewers looking for the wrong image.
+Release #261 listed [`a0cb6fc…`][manifest-cli] as the candidate CLI but published a task using [`975ec70…`][task-cli]. Preparation now puts the selected CLI into the bundle before review. Acceptance rejects a bundle that disagrees with the manifest.
 
-1. **Confirm the full release completed.** Open the [`konflux-policy` run][publish] for the merge, as in [run 41855742425][example-run]. In `acceptance-tests`, check the `Using releases/.../images.json` line and that `make acceptance` passed. Confirm all four publication jobs below also succeeded.
+1. **Confirm the full release completed.** Open the [`konflux-policy` run][publish] for the merge, as in [run 41855742425][example-run]. In `acceptance-tests`, check the `Using releases/.../images.json` line and that `make acceptance` passed. Confirm both `tag` and `tekton-catalog` succeeded.
 
-   **Stop if the full release is incomplete.** Publication writes to Quay and Git separately. Once the bundle tag moves, new integration runs can use the bundle even if the catalog push fails. Hold the handoff and [check which destinations changed](#partial-publication-or-rollback) before retrying. If you deliberately ran acceptance only, record the test result and end here.
+   **Stop if the full release is incomplete.** Publication writes to Quay and Git separately. Once the bundle tag moves, new integration runs can use the bundle even if the catalog push fails. Hold the handoff and [check which destinations changed](#partial-publication-or-rollback) before retrying. For an acceptance-only run, compare the bundle ref in the Golden scenarios with the `tekton-task` row, and the `validate` step image in the uploaded `task-definitions` with the CLI row. Record the test result; there are no publication jobs to verify.
 
-2. **Collect the versions from this run.** Use `crane digest <image-reference>` to compare each registry destination with its job output.
+2. **Collect the versions from this run.** Compare `crane digest <destination>:konflux` with the corresponding `digest` in the reviewed `images.json` for all eight registry destinations.
 
    | What to collect | Where to find it and what to compare |
    | --- | --- |
-   | **Rebuilt task bundle** | In `tekton-task-bundle`, find the `run-<UTC-date>-<run-id>-<attempt>` tag printed by the [bundle publication step][example-bundle-step]. Record that tag and its digest; `quay.io/conforma/tekton-task:konflux` must resolve to the same digest for this release. |
-   | **Task-catalog commit** | In `tekton-catalog`, find the commit pushed to `conforma/tekton-catalog` on `konflux`. Record its full SHA, or the existing revision if the job reported no file changes. The [example commit `ffb55a3`][example-commit] shows the updated tasks, the added StepAction and a link back to the run. |
-   | **CLI image** | In `acceptance-tests` → **Resolve tested image digests**, find the CLI read from the input bundle. In `tag` → **Tag tested images by digest**, check that `quay.io/conforma/cli:konflux` resolves to that digest. |
-   | **Policy images and mirrors** | Match each destination in `tag` → **Tag policy images** to its `policy` entry in `images.json`. In the `task-definitions` artifact from `update-task-definitions`, check that `POLICY_BUNDLE_DIGEST` defaults to the promoted release-policy digest and that the StepActions from `quay.io/conforma/step-actions:snapshot` are present. In #261, `507e458…` appears in both the [release-policy entry][manifest-policy] and the [published task default][task-policy-default]. |
+   | **Tested task bundle** | `quay.io/conforma/tekton-task:konflux` must match the `tekton-task` row, not `builtFrom.tasks`. |
+   | **Task-catalog commit** | In `tekton-catalog`, find the commit pushed to `conforma/tekton-catalog` on `konflux`. Record its full SHA, or the existing revision if the job reported no file changes. Compare the published tasks and StepActions at that commit to the `task-definitions` artifact extracted from the tested digest. |
+   | **CLI image** | `quay.io/conforma/cli:konflux` and the `validate` step in both verify tasks must match the CLI row. |
+   | **Policy images and mirrors** | Check each primary tag and its mirror against its policy row. Both verify tasks must default `POLICY_BUNDLE_DIGEST` to the release-policy digest. |
 
 3. **Hand off the record.** Once all destinations agree, share the release PR, release directory, run URL and full values above with workload owners and Release Service maintainers. For example, [Release Service PR #2722][managed-pr] pinned the [full SHA of `ffb55a3`][pipeline-revision] in its pipeline files. Confirmation that a workload actually ran those versions comes in step 5.
 
@@ -83,7 +83,7 @@ For example, the manifest in #261 listed [`a0cb6fc…`][manifest-cli] as the can
 2. **If you're reviewing a catalog sync to `main`, check which files changed.**
    - **Only files under `tasks/`:** [Catalog PR #309][catalog-task-sync] set the CLI image in three tasks to [`975ec70…`][task-cli], the digest release #261 later published. Merging #309 did not roll out those tasks: the default ITS loads them from Quay.
    - **The selected pipeline YAML:** The earlier [catalog PR #286][catalog-sync-pr] changed the pipeline's [`WORKERS` default][pipeline-workers] from `1` to `2`. A new run following `main` can pick up that change without a Conforma release.
-3. **Ask the workload owner for the next integration run after publication.** The pipeline resolves both [`collect-keyless-params`][integration-collect] and [`verify-enterprise-contract`][integration-verify] from `quay.io/conforma/tekton-task:konflux`. Once [publication moves the tag][example-bundle-step], a production ITS using this default can pick up the new bundle without a catalog PR or separate staging promotion. [Compare the run's resolved digests with the published bundle digest](#5-confirm-adoption-per-consumer).
+3. **Ask the workload owner for the next integration run after publication.** The pipeline resolves both [`collect-keyless-params`][integration-collect] and [`verify-enterprise-contract`][integration-verify] from `quay.io/conforma/tekton-task:konflux`. Once publication moves the tag, a production ITS using this default can pick up the new bundle without a catalog PR or separate staging promotion. [Compare the run's resolved digests with the published bundle digest](#5-confirm-adoption-per-consumer).
 
    **Note (legacy):** [Renovate PR #3379][build-pr] updated bundle pins in the [deprecated `build-definitions` pipeline][legacy-pipeline] alongside a CLI pin for that repository's own CI.
 
@@ -115,7 +115,7 @@ For example, the manifest in #261 listed [`a0cb6fc…`][manifest-cli] as the can
 
 1. **Select a new `PipelineRun` with the workload owner.** For integration, choose one that started after the bundle tag moved. For a managed release, choose one after the relevant environment promotion and check the pipeline repository, path and revision selected by `ReleasePlanAdmission.spec.pipeline.pipelineRef`.
 2. **Record the resolved pipeline Git commit.** Then check the tasks against the publication record:
-   - **Integration:** Check the `TaskRun` provenance for both pipeline tasks, `collect-keyless-params` and `verify`. Each resolved bundle digest should match the rebuilt bundle digest from step 2. The pipeline commit alone cannot identify a bundle fetched by tag.
+   - **Integration:** Check the `TaskRun` provenance for both pipeline tasks, `collect-keyless-params` and `verify`. Each resolved bundle digest should match the tested bundle digest from step 2. The pipeline commit alone cannot identify a bundle fetched by tag.
    - **Managed release:** Compare the verification task's resolved Git commit with the task-catalog SHA from step 2.
 3. **Record what the verification task ran.** Check its CLI image digest, effective policy reference and digest, and validation result. Link the run evidence to the publication record and, for managed releases, the catalog PR and promotion run or hotfix PR. Report adoption for the workload and environment you verified.
 
@@ -133,7 +133,7 @@ For example, the manifest in #261 listed [`a0cb6fc…`][manifest-cli] as the can
 
 #### The changelog and `images.json` give different digests for the same candidate
 
-**Why this happens:** The generator looks up `:latest` more than once. If the tag moves during generation, the changelog can describe a different image from the one in the manifest.
+**Why this matters:** The generator renders from one snapshot. A mismatch indicates that the two files no longer describe the same preparation.
 
 **What to do:** Compare the full digests for the same repository in both files. Regenerate them together and review the new behavior report. Editing one digest by hand leaves the comparison tied to the old inputs.
 
@@ -143,9 +143,9 @@ For example, the manifest in #261 listed [`a0cb6fc…`][manifest-cli] as the can
 
 **What to do:** Identify the rule in the check output and inspect its RFC 3339 date. To reproduce, set `RELEASE_DIR` to the proposal directory and run `bash ./hack/check-release-lead-time.sh "$RELEASE_DIR/images.json"`. Resolve the rule or candidate selection with the policy reviewer before merging.
 
-#### A push starts publication but the run reports `No images.json found`
+#### A push starts publication but CI cannot select one manifest
 
-**Why this happens:** Any change under `releases/**` on `main` can trigger the workflow. On a push it selects the first *newly added* manifest; editing an existing changelog or manifest gives it no new one to select.
+**Why this happens:** Any change under `releases/**` on `main` can trigger the workflow. A push must add exactly one `releases/<id>/images.json`; editing an existing file or adding several manifests does not identify one candidate.
 
 **What to do:** For a new proposal, check that the PR adds `releases/<directory>/images.json`. To use an existing directory, dispatch [`konflux-policy`][publish] manually with that `release_dir`, with or without the `releases/` prefix. Choose the publication switches before starting the run.
 
@@ -153,11 +153,11 @@ For example, the manifest in #261 listed [`a0cb6fc…`][manifest-cli] as the can
 
 **Why this needs care:** Manual dispatch uses an existing proposal, but all three publication switches default to `true`. Leaving them enabled publishes images and catalog files after acceptance.
 
-**What to do:** Select the intended `release_dir`. Set `run_tag`, `run_tekton_task_bundle` and `run_tekton_catalog` **all to `false`** for acceptance only. For a deliberately partial run, enable only the outputs you intend to publish. If you publish tasks with `run_tag=false`, their policy default comes from the **existing** `release-policy:konflux` tag.
+**What to do:** Select the intended `release_dir`. Set `run_tag`, `run_tekton_task_bundle` and `run_tekton_catalog` **all to `false`** for acceptance only. For a partial run, enable only the outputs you need: `run_tag` moves policies, mirrors and the CLI; `run_tekton_task_bundle` moves only the tested bundle tag; `run_tekton_catalog` can publish its extracted files without either registry switch. The task's policy default is fixed during preparation.
 
 #### Acceptance passed but the Golden reports contain violations
 
-**Why this happens:** The scenarios use `STRICT=false`: success means the pipelines completed. They resolve `:latest` references, and the workflow rebuilds the final bundle after acceptance.
+**Why this happens:** The scenarios use `STRICT=false`: success means the pipelines completed. CI binds the reviewed bundle and release-policy digests but does not change the policy collections or the scenario targets. Ordinary developer `make acceptance` runs still use the tracked feature defaults.
 
 **What to do:** Use the proposal's behavior report to review changes in policy findings. For questions about which versions shipped, use the publication record; for what a workload evaluated, inspect its Conforma `TaskRun` in step 5.
 
@@ -191,24 +191,22 @@ For example, the manifest in #261 listed [`a0cb6fc…`][manifest-cli] as the can
 
 ### Partial publication or rollback
 
-**Problem:** A run failed after moving some release tags, or the bundle and catalog point to different releases. The two final jobs finish independently. A later failure does not undo earlier writes, and another run may already have published newer outputs.
+**Problem:** A run failed after moving some release tags, or the bundle and catalog point to different releases. Registry and Git updates are not atomic. A failure does not undo earlier writes, and another run may already have published newer outputs.
 
 **What to do:**
 
 1. **Inventory first.** Pause downstream pin updates and coordinate with other release operators. Compare completed jobs, destination tags, the catalog SHA and any consumer pins already changed. Pausing pin updates does not stop integration runs from using `:konflux`. If the bundle tag moved, ask workload owners to check which runs resolved the new digest.
 
-   If the bundle reached Quay and only `tekton-catalog` failed, check that the original run still has the `task-definitions` artifact used to build that bundle and that no newer release has superseded this one. If either check fails, keep downstream pins on hold and coordinate a new full publication or rollback. Otherwise, rerun **only [`tekton-catalog`][catalog-artifact] in the original run**. Before handing off, compare the tasks and StepActions it publishes with those in the bundle at its recorded digest.
+   If only `tekton-catalog` failed, check that no newer release superseded this one. Rerun the catalog job with the original `task-definitions` artifact, or dispatch catalog-only against the same commit and prepared manifest. Compare the published files with those extracted from the recorded bundle before handing off.
 
-   **Caution:** Do not start a new catalog-only dispatch to finish an earlier release. Even with the same `release_dir`, a new run resolves the task bundle, policy and StepActions again. The catalog can then differ from the bundle already on Quay.
-
-2. **For rollback, select a known-good release.** Use its full handoff or recover the policy digests from its manifest, the published CLI digest from its successful tag-job log, and the rebuilt bundle from its bundle-job log and run tag. **Do not dispatch an old `release_dir` as a rollback**; it resolves current bundle inputs again.
+2. **For rollback, select a known-good release.** Use its prepared manifest and catalog commit. Historical manifests without `builtFrom` are still readable but cannot be dispatched: their task row names a source bundle. For those releases recover the actual CLI and final bundle digests from the original publication record.
 3. **Restore registry tags with approved access.** For each policy, set `IMAGE` and `DIGEST` from the known-good manifest. Run the copy once with `DEST` set to the primary repository and once for each listed mirror. For the CLI, use its repository and its actual published digest.
 
    ```bash
-   skopeo copy --all "docker://${IMAGE}@${DIGEST}" "docker://${DEST}:konflux"
+   skopeo copy --all --preserve-digests "docker://${IMAGE}@${DIGEST}" "docker://${DEST}:konflux"
    ```
 
-   For the rebuilt task bundle, set `BUNDLE_DIGEST` to the verified previous `sha256:...` digest. The old run tag is not required:
+   For the task bundle, set `BUNDLE_DIGEST` to the verified previous `sha256:...` digest. The old run tag is not required:
 
    ```bash
    crane tag "quay.io/conforma/tekton-task@${BUNDLE_DIGEST}" konflux
@@ -236,10 +234,6 @@ For example, the manifest in #261 listed [`a0cb6fc…`][manifest-cli] as the can
 [managed-pipeline]: https://github.com/konflux-ci/release-service-catalog/blob/b895c71e57258f2870674a105a1f2c0b6ad1e564/pipelines/managed/calunga-push-npm-to-pulp/calunga-push-npm-to-pulp.yaml#L257-L267
 [manifest-cli]: https://github.com/conforma/infra-deployments-ci/blob/f22b8608f4e15649c249e9dfa4362e2dc18a894f/releases/2026-11-02T10%3A22%3A39/images.json#L27-L28
 [task-cli]: https://github.com/conforma/tekton-catalog/blob/ffb55a37e4963fc6d051239aca35841342098689/tasks/verify-enterprise-contract/0.1/verify-enterprise-contract.yaml#L280-L282
-[manifest-policy]: https://github.com/conforma/infra-deployments-ci/blob/f22b8608f4e15649c249e9dfa4362e2dc18a894f/releases/2026-11-02T10%3A22%3A39/images.json#L5
-[task-policy-default]: https://github.com/conforma/tekton-catalog/blob/ffb55a37e4963fc6d051239aca35841342098689/tasks/verify-enterprise-contract/0.1/verify-enterprise-contract.yaml#L114
-[example-bundle-step]: https://github.com/conforma/infra-deployments-ci/blob/f22b8608f4e15649c249e9dfa4362e2dc18a894f/.github/workflows/konflux-policy.yaml#L268-L271
-[catalog-artifact]: https://github.com/conforma/infra-deployments-ci/blob/e2e4a9ac553cf94e96c6a624ad6b45c5f4dfdc28/.github/workflows/konflux-policy.yaml#L279-L283
 [pipeline-revision]: https://github.com/konflux-ci/release-service-catalog/blob/b895c71e57258f2870674a105a1f2c0b6ad1e564/pipelines/managed/calunga-push-npm-to-pulp/calunga-push-npm-to-pulp.yaml#L263-L264
 [legacy-pipeline]: https://github.com/konflux-ci/build-definitions/blob/88d1231f6c10873132600522a27893837b7a0632/pipelines/enterprise-contract.yaml#L1-L5
 [build-pr]: https://github.com/konflux-ci/build-definitions/pull/3379/files
