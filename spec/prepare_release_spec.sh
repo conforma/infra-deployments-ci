@@ -20,7 +20,7 @@ Describe "prepare-release.sh"
     release="${TMPDIR}/release"
 
     # crane double. digest: cli:latest answers B on the first lookup and C
-    # afterwards (the moving tag); run-* tags answer from the recorded push;
+    # afterwards (the moving tag); rc-* tags answer from the recorded push;
     # digest refs answer with their own digest. manifest: serves the raw or
     # pushed YAML as bundle layers. blob: tars up the matching file.
     cat > "${MOCK_BIN}/crane" <<'EOF'
@@ -38,7 +38,7 @@ case "${1:-}" in
         */build-task-policy:latest) echo "$build_policy" ;;
         */tekton-task:latest) echo "$S" ;;
         */step-actions:snapshot) echo "$T" ;;
-        */tekton-task:run-*)
+        */tekton-task:rc-*)
           [[ $2 == "$(cat "$REG/tag")" ]]
           digest=${RETENTION_DIGEST-$F}
           [[ -n $digest ]] || { echo 'retention digest unavailable' >&2; exit 1; }
@@ -220,7 +220,7 @@ EOF
       cat > "$MOCK_BIN/tkn" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ $1 == bundle && $2 == push && $3 == quay.io/conforma/tekton-task:run-?* ]]
+[[ $1 == bundle && $2 == push && $3 == quay.io/conforma/tekton-task:rc-?* ]]
 [[ -z ${FAIL_PUSH:-} ]]
 echo "$3" > "$REG/tag"
 shift 3
@@ -460,7 +460,7 @@ EOF
         The status should be failure
         The stderr should include "$2"
         The path "$REG/tag" should be file
-        The contents of file "$CRANE_LOG" should include "digest $bundle:run-"
+        The contents of file "$CRANE_LOG" should include "digest $bundle:rc-"
         The path "$release/images.json" should not be exist
       End
     End
