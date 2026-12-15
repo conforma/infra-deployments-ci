@@ -73,6 +73,55 @@ func TestParseOCIRef(t *testing.T) {
 	}
 }
 
+func TestParseRegoRulesCollections(t *testing.T) {
+	blockStyle := `package example
+# METADATA
+# title: Block style rule
+# custom:
+#   short_name: block_style
+#   collections:
+#     - minimal
+#     - redhat
+deny if {
+    true
+}
+`
+	flowStyle := `package example
+# METADATA
+# title: Flow style rule
+# custom:
+#   short_name: flow_style
+#   collections: [minimal, "redhat", 'policy_data']
+deny if {
+    true
+}
+`
+	tests := []struct {
+		name  string
+		input string
+		want  []string
+	}{
+		{"block style", blockStyle, []string{"minimal", "redhat"}},
+		{"flow style", flowStyle, []string{"minimal", "redhat", "policy_data"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rules := parseRegoRules(tc.input)
+			if len(rules) != 1 {
+				t.Fatalf("parsed %d rules, want 1", len(rules))
+			}
+			// The single rule's metadata is the last one seen.
+			var got []string
+			for _, r := range rules {
+				got = r.collections
+			}
+			if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+				t.Errorf("collections = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestNewRuleMetadataReachesLeadTimeCheck(t *testing.T) {
 	oldRule := `package example
 # METADATA
