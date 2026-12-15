@@ -29,6 +29,11 @@ set -euo pipefail
 echo "$*" >> "$CRANE_LOG"
 case "${1:-}" in
   digest)
+    if [[ -n ${MOCK_GOLDEN_RPM_INACCESSIBLE:-} ]]; then
+      case "$2" in
+        *golden-rpm*) echo 'simulated inaccessible image' >&2; exit 1 ;;
+      esac
+    fi
     if [[ $2 == quay.io/conforma/cli:latest ]]; then
       if [[ $(grep -Fxc "$*" "$CRANE_LOG") == 1 ]]; then echo "$B"; else echo "$C"; fi
     else
@@ -334,6 +339,15 @@ EOF
         The status should be failure
         The output should include "Extracted"
         The stderr should include "Unpinned create-trusted-artifact"
+      End
+
+      It "refuses acceptance when a Golden image is unreachable"
+        export MOCK_GOLDEN_RPM_INACCESSIBLE=1
+        When run bind
+        The status should be failure
+        The stderr should include "Acceptance cannot fetch"
+        The stderr should include "golden-rpm/golden-rpm:latest"
+        The path "$catalog" should not be exist
       End
 
       Describe "missing StepAction revisions"

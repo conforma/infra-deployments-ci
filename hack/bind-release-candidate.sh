@@ -18,6 +18,19 @@ refs=$(jq -ers -L "$scripts" '
 ' "$manifest")
 IFS=$'\t' read -r bundle cli policy <<< "$refs"
 
+# The Golden scenarios fetch their images anonymously, and a private image
+# does not fail them: the CLI records the fetch error and STRICT=false lets
+# the scenario pass without validating anything. Refuse to run acceptance
+# against images the runner cannot pull. If CI later gains credentials or a
+# mirror for these images, give the same credentials to this check.
+golden_images=$(grep -hoE '"containerImage": *"[^"]+"' "$features"/validate_golden{,_ta}.feature |
+    sed 's/.*: *"//;s/"$//' | sort -u)
+[[ -n $golden_images ]] || { echo 'ERROR: no containerImage refs found in the Golden features' >&2; exit 1; }
+while IFS= read -r ref; do
+    crane digest "$ref" >/dev/null ||
+        { echo "ERROR: Acceptance cannot fetch $ref anonymously; the Golden scenarios would pass without validating it" >&2; exit 1; }
+done <<< "$golden_images"
+
 # A brand-new catalog directory proves this is the first bind of the run.
 mkdir -- "$catalog"
 
