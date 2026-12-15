@@ -15,26 +15,46 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# Compare a pinned candidate against :konflux. Only --prepare stages a bundle.
-# Usage: generate-changelog.sh [<preview-dir>|-] | --prepare <new-release-dir>
+# Compare a pinned candidate against :konflux. --dry-run never writes to
+# Quay; only --stage pushes, and only under a retention tag.
+# Usage: prepare-release.sh --stage <new-release-dir> | --dry-run [<preview-dir>]
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-# Three modes: "--prepare <new-release-dir>" stages a release bundle and
-# writes a publishable manifest; a directory argument (or none) renders a
-# preview there; "-" writes the changelog to stdout. Previews never write
-# to Quay; only --prepare pushes, and only under a retention tag.
-prepare=false
-if [[ ${1:-} == --prepare ]]; then
-    [[ $# == 2 && -n $2 && $2 != - ]] || { echo 'Usage: --prepare <new-release-dir>' >&2; exit 1; }
-    prepare=true
-    shift
-fi
-[[ $# -le 1 ]] || { echo 'Expected one output directory' >&2; exit 1; }
-RELEASE_DIR="${1:-${REPO_ROOT}/releases/$(date -u +%Y-%m-%dT%H:%M:%S)}"
+usage() {
+    cat >&2 <<'EOF'
+Usage: prepare-release.sh --stage <new-release-dir> | --dry-run [<preview-dir>]
+
+--stage    Snapshot the candidate digests, pin and push the bundle to an
+           rc- retention tag, then write images.json and changelog.md to
+           the new directory.
+--dry-run  Render the changelog and behavior report without writing to
+           Quay. Writes preview files to <preview-dir>, or stdout without one.
+EOF
+    exit 1
+}
+
+# Two modes, named for their side effects: --dry-run never touches the
+# registry; --stage pins the candidate and pushes the bundle. A bare
+# invocation prints usage instead of guessing.
+stage=false
+case "${1:-}" in
+    --stage)
+        [[ $# == 2 && -n $2 ]] || usage
+        stage=true
+        RELEASE_DIR=$2
+        ;;
+    --dry-run)
+        [[ $# -le 2 ]] || usage
+        RELEASE_DIR=${2:--}
+        ;;
+    *)
+        usage
+        ;;
+esac
 
 TMPDIR_BASE=$(mktemp -d)
 trap 'rm -rf "$TMPDIR_BASE"' EXIT
@@ -214,7 +234,7 @@ write_candidate_images() {
 #   4. read the finished digest back from the registry;
 #   5. record that digest in the tekton-task row, keeping the source refs
 #      under builtFrom for review.
-prepare_bundle() {
+stage_bundle() {
     local catalog="$TMPDIR_BASE/catalog" actions=quay.io/conforma/step-actions
     local repo tasks cli policy retention digest file
     local files=()
@@ -231,9 +251,11 @@ prepare_bundle() {
     # ...then pin the CLI, policy default and StepAction revision inside them.
     "$SCRIPT_DIR/release-bundle-pins.sh" prepare "$catalog" "$cli" "$policy"
     for file in "$catalog"/*/*/*/*.yaml; do files+=(-f "$file"); done
-    # A unique tag per attempt; the run- prefix matches the orphan-cleanup
-    # convention. :konflux moves only in CI, after acceptance.
-    retention="$repo:run-$(date -u +%F)-$(openssl rand -hex 16)"
+    # A unique release-candidate tag per attempt. Nothing sweeps these:
+    # the orphan cleanup is stalled, so abandoned attempts accumulate, and
+    # a revived cleanup should cover rc- tags and the legacy run- pile.
+    # :konflux moves only in CI, after acceptance.
+    retention="$repo:rc-$(date -u +%F)-$(openssl rand -hex 16)"
     tkn bundle push "$retention" "${files[@]}"
     # The registry, not tkn's output, is the authority on what was pushed.
     digest=$(resolve_digest "$retention")
@@ -249,7 +271,7 @@ prepare_bundle() {
 # Main
 # ---------------------------------------------------------------------------
 
-if $prepare; then
+if $stage; then
     mkdir -p -- "$(dirname "$RELEASE_DIR")"
     # A release directory must be new, so a retry can never silently
     # replace an earlier candidate that is already under review.
@@ -262,7 +284,7 @@ fi
 write_candidate_images "$CANDIDATE_IMAGES_FILE"
 # Stage before publishing: if the push or any pin fails here, images.json
 # is never copied into the release directory, so nothing is left to submit.
-if $prepare; then prepare_bundle >&2; fi
+if $stage; then stage_bundle >&2; fi
 if [[ $RELEASE_DIR != - ]]; then
     cp "$CANDIDATE_IMAGES_FILE" "$RELEASE_DIR/images.json"
     exec 1>"$RELEASE_DIR/changelog.md"
@@ -272,7 +294,7 @@ echo "Generating changelog..." >&2
 # --- Section 1: Image digests (read from the snapshot, never re-resolved) ---
 
 echo "# Konflux Policy Release"
-if ! $prepare; then echo '> Preview only. No release bundle was staged.'; fi
+if ! $stage; then echo '> Preview only. No release bundle was staged.'; fi
 echo ""
 echo "> Conforma policy update for Red Hat's Konflux deployment."
 echo ""
@@ -360,7 +382,7 @@ cat "$POLICY_BEHAVIOR_FILE"
 
 if [[ "$RELEASE_DIR" != "-" ]]; then
     label=Preview
-    if $prepare; then label=Release; fi
+    if $stage; then label=Release; fi
     echo "$label written to ${RELEASE_DIR}/" >&2
 fi
 echo "Done." >&2

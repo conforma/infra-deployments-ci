@@ -43,7 +43,7 @@ Release PR merges to main in conforma/infra-deployments-ci
 1. **Generate the proposal.** From the root of `conforma/infra-deployments-ci`, with the [generator tools and registry access][setup] in place, run:
 
    ```bash
-   ./hack/generate-changelog.sh --prepare "releases/$(date -u +%Y-%m-%dT%H:%M:%S)"
+   ./hack/prepare-release.sh --stage "releases/$(date -u +%Y-%m-%dT%H:%M:%S)"
    ```
 
 2. **Review `changelog.md`** in the new `releases/<UTC-timestamp>/` directory. Check the source PRs, added and removed rules, affected collections and effective dates. Read the behavior report: it compares the current CLI and policy with the candidate pair using the same Golden container and RPM image digests and evaluation time. Account for any change in warnings or violations in the proposal.
@@ -127,7 +127,7 @@ Release #261 listed [`a0cb6fc…`][manifest-cli] as the candidate CLI but publis
 
 #### The generator wrote release files but the behavior report is missing or incomplete
 
-**Why this happens:** `generate-changelog.sh` writes `changelog.md` and `images.json` before it finishes comparing the Golden container and RPM images. Both files can exist after a failed pull or validation command.
+**Why this happens:** `prepare-release.sh` writes `changelog.md` and `images.json` before it finishes comparing the Golden container and RPM images. Both files can exist after a failed pull or validation command.
 
 **What to do:** Check the generator's exit status and first error. For a pull error, confirm the container engine can read both Golden images; set `REGISTRY_AUTH_FILE` to a Docker-compatible auth file if needed. Fix the reported error, regenerate the proposal and check that both Golden comparisons completed before opening the PR.
 
@@ -206,7 +206,7 @@ Release #261 listed [`a0cb6fc…`][manifest-cli] as the candidate CLI but publis
    skopeo copy --all --preserve-digests "docker://${IMAGE}@${DIGEST}" "docker://${DEST}:konflux"
    ```
 
-   For the task bundle, set `BUNDLE_DIGEST` to the verified previous `sha256:...` digest. The old run tag is not required:
+   For the task bundle, set `BUNDLE_DIGEST` to the verified previous `sha256:...` digest. The retention tag is not required:
 
    ```bash
    crane tag "quay.io/conforma/tekton-task@${BUNDLE_DIGEST}" konflux
