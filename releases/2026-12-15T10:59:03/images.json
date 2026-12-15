@@ -1,0 +1,39 @@
+{
+  "policy": [
+    {
+      "image": "quay.io/conforma/release-policy",
+      "mirrors": [
+        "quay.io/enterprise-contract/ec-release-policy"
+      ],
+      "digest": "sha256:36366e418d4fa734c2ef33ae8e79d0d7e179b3e57cc5b96683de83d814ca4e17"
+    },
+    {
+      "image": "quay.io/conforma/task-policy",
+      "mirrors": [
+        "quay.io/enterprise-contract/ec-task-policy"
+      ],
+      "digest": "sha256:16a3ba03b2cd30bccc09d1329bdbc5c81d2828afc85190a2e547bb6537246f52"
+    },
+    {
+      "image": "quay.io/conforma/build-task-policy",
+      "mirrors": [
+        "quay.io/enterprise-contract/ec-build_task-policy"
+      ],
+      "digest": "sha256:f2201429bf96358956606b8833b28e2c931c354e8d64f80b1e246538f89ce554"
+    }
+  ],
+  "components": [
+    {
+      "image": "quay.io/conforma/cli",
+      "digest": "sha256:0d51b2d890b6c5cfd85447716868705b4ba3d5c5c3306e8a3efb516e0f0febd1"
+    },
+    {
+      "image": "quay.io/conforma/tekton-task",
+      "digest": "sha256:8fface6e004e2193b4ff2c566e266088e26945b78014c0e82f354acd8b6b8c8e",
+      "builtFrom": {
+        "tasks": "quay.io/conforma/tekton-task@sha256:995e8873ac4ded269ed685fd76730124384f178edf5abb78f83f08f523e90939",
+        "stepActions": "quay.io/conforma/step-actions@sha256:9cad8a94315cfa5dfe6b17ff0439715a63c9d44779bde2c215fb18ea0d9d0863"
+      }
+    }
+  ]
+}
