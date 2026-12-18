@@ -5,13 +5,13 @@ Keep infra-deployments updated with the latest Enterprise Contract components.
 For the complete release process from changelog generation through image and
 Tekton task publication, see [the release workflow guide](docs/RELEASE_WORKFLOW.md).
 
-## Generate a policy behavior changelog
+## Prepare a release proposal
 
-`hack/generate-changelog.sh` compares the current `:konflux` images with a
-snapshot of the candidate digests. The `Policy Behavior Changes` section
-validates the Golden container and Golden RPM targets four times in total.
-Policy behavior differences are informational; failed image pulls, invalid
-policy configuration, command failures, and malformed reports return an error.
+`hack/prepare-release.sh` snapshots the candidate digests and renders the
+proposal. The `Policy Behavior Changes` section validates the Golden
+container and Golden RPM targets four times in total. Policy behavior
+differences are informational; failed image pulls, invalid policy
+configuration, command failures, and malformed reports return an error.
 
 The target images, display names, and policy collections are defined in
 [`hack/policy-behavior/targets.json`](hack/policy-behavior/targets.json).
@@ -34,7 +34,8 @@ The workflow requires:
 
 Preparing a release also requires `tkn`, `openssl`, GNU `realpath`, `tar`,
 `gzip` and local Quay credentials that can push to `quay.io/conforma/tekton-task`.
-Only `--prepare` writes to Quay. It creates a unique `run-` tag, not `:konflux`.
+Only `--stage` writes to Quay. It creates a unique `rc-<date>-<hex>` tag,
+not `:konflux`.
 
 The container engine must be running and able to pull from Quay. Anonymous
 pulls are normally sufficient. If registry authentication is required, set
@@ -60,7 +61,7 @@ export REGISTRY_AUTH_FILE="$HOME/.docker/config.json"
 ### Release output and comparison inputs
 
 The changelog takes its candidate images, commit revisions and rule diffs
-from the same `images.json` as the behavior comparison. With `--prepare`,
+from the same `images.json` as the behavior comparison. With `--stage`,
 the `tekton-task` row identifies the **finished bundle**. Its `builtFrom`
 refs identify the task and StepAction sources, not images to promote.
 If the behavior comparison fails, the files remain for diagnosis. Do not
@@ -77,17 +78,17 @@ The comparison uses:
 - a rendered policy file whose `spec.sources[0].policy` matches the release and
   whose `spec.sources[0].config.include` matches the target image.
 
-Run the generator from the repository root:
+Run the tool from the repository root:
 
 ```bash
-./hack/generate-changelog.sh -                              # preview on stdout
-./hack/generate-changelog.sh                                # preview in a timestamped directory
-./hack/generate-changelog.sh --prepare releases/my-candidate # stage a release in a new directory
+./hack/prepare-release.sh --dry-run                           # changelog on stdout
+./hack/prepare-release.sh --dry-run releases/my-preview      # preview files in a directory
+./hack/prepare-release.sh --stage releases/my-candidate      # stage a release in a new directory
 ```
 
-You can also pass an output directory without `--prepare` for a local preview.
-Previews and historical manifests remain readable but are not eligible for
-publication. For a direct behavior comparison, provide a candidate manifest:
+`--dry-run` never writes to Quay. Preview and historical manifests remain
+readable but are not eligible for publication. For a direct behavior
+comparison, provide a candidate manifest:
 
 ```bash
 ./hack/policy-behavior/compare-policy-behavior.sh \
@@ -114,7 +115,7 @@ added-violations rows.
 Run the shell syntax checks and the ShellSpec suite from the repository root:
 
 ```bash
-bash -n hack/generate-changelog.sh
+bash -n hack/prepare-release.sh
 bash -n hack/policy-behavior/compare-policy-behavior.sh
 shellspec
 ```

@@ -1,5 +1,5 @@
-Describe "generate-changelog.sh"
-  SCRIPT="./hack/generate-changelog.sh"
+Describe "prepare-release.sh"
+  SCRIPT="./hack/prepare-release.sh"
 
   setup() {
     setup_tmpdir
@@ -20,7 +20,7 @@ Describe "generate-changelog.sh"
     release="${TMPDIR}/release"
 
     # crane double. digest: cli:latest answers B on the first lookup and C
-    # afterwards (the moving tag); run-* tags answer from the recorded push;
+    # afterwards (the moving tag); rc-* tags answer from the recorded push;
     # digest refs answer with their own digest. manifest: serves the raw or
     # pushed YAML as bundle layers. blob: tars up the matching file.
     cat > "${MOCK_BIN}/crane" <<'EOF'
@@ -29,6 +29,11 @@ set -euo pipefail
 echo "$*" >> "$CRANE_LOG"
 case "${1:-}" in
   digest)
+    if [[ -n ${MOCK_GOLDEN_RPM_INACCESSIBLE:-} ]]; then
+      case "$2" in
+        *golden-rpm*) echo 'simulated inaccessible image' >&2; exit 1 ;;
+      esac
+    fi
     if [[ $2 == quay.io/conforma/cli:latest ]]; then
       if [[ $(grep -Fxc "$*" "$CRANE_LOG") == 1 ]]; then echo "$B"; else echo "$C"; fi
     else
@@ -38,7 +43,7 @@ case "${1:-}" in
         */build-task-policy:latest) echo "$build_policy" ;;
         */tekton-task:latest) echo "$S" ;;
         */step-actions:snapshot) echo "$T" ;;
-        */tekton-task:run-*)
+        */tekton-task:rc-*)
           [[ $2 == "$(cat "$REG/tag")" ]]
           digest=${RETENTION_DIGEST-$F}
           [[ -n $digest ]] || { echo 'retention digest unavailable' >&2; exit 1; }
@@ -124,7 +129,7 @@ EOF
   After "cleanup"
 
   It "keeps the first candidate even when cli:latest moves during rendering"
-    When run script "$SCRIPT" "${TMPDIR}/release"
+    When run script "$SCRIPT" --dry-run "${TMPDIR}/release"
     The status should be success
     The path "${TMPDIR}/release/images.json" should be file
     The path "${TMPDIR}/release/changelog.md" should be file
@@ -141,31 +146,38 @@ EOF
   End
 
   It "renders a registry-read-only preview to stdout"
-    When run script "$SCRIPT" -
+    When run script "$SCRIPT" --dry-run
     The status should be success
     The output should include "Preview only"
     The output should include "Candidate CLI: \`quay.io/conforma/cli@$B\`"
     The stderr should include "Done."
   End
 
-  It "requires an output directory with --prepare"
-    When run script "$SCRIPT" --prepare
+  It "prints usage when run without a mode"
+    When run script "$SCRIPT"
     The status should be failure
-    The stderr should include 'Usage: --prepare <new-release-dir>'
+    The stderr should include "Usage: prepare-release.sh"
+    The path "$CRANE_LOG" should not be exist
+  End
+
+  It "requires a new directory with --stage"
+    When run script "$SCRIPT" --stage
+    The status should be failure
+    The stderr should include "Usage: prepare-release.sh"
     The path "$CRANE_LOG" should not be exist
   End
 
   It "rejects extra output paths"
-    When run script "$SCRIPT" "$release" "$TMPDIR/extra"
+    When run script "$SCRIPT" --dry-run "$release" "$TMPDIR/extra"
     The status should be failure
-    The stderr should include 'Expected one output directory'
+    The stderr should include "Usage: prepare-release.sh"
     The path "$release" should not be exist
   End
 
   It "does not overwrite a release manifest with a preview"
     mkdir "$release"
     printf original > "$release/images.json"
-    When run script "$SCRIPT" "$release"
+    When run script "$SCRIPT" --dry-run "$release"
     The status should be failure
     The stderr should include "Refusing to overwrite $release/images.json"
     The contents of file "$release/images.json" should equal original
@@ -213,7 +225,7 @@ EOF
       cat > "$MOCK_BIN/tkn" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ $1 == bundle && $2 == push && $3 == quay.io/conforma/tekton-task:run-?* ]]
+[[ $1 == bundle && $2 == push && $3 == quay.io/conforma/tekton-task:rc-?* ]]
 [[ -z ${FAIL_PUSH:-} ]]
 echo "$3" > "$REG/tag"
 shift 3
@@ -224,7 +236,7 @@ EOF
     Before "setup_bundle"
 
     It "stages CLI B rather than source CLI A, then renders final bundle F"
-      When run script "$SCRIPT" --prepare "$release"
+      When run script "$SCRIPT" --stage "$release"
       The status should be success
       The stderr should include "Done."
       for name in verify-enterprise-contract verify-conforma-konflux-ta; do
@@ -246,7 +258,7 @@ EOF
       # Prepare the candidate once, then let cli:latest move to C before CI
       # binds it: the review-time drift scenario from #261.
       setup_review() {
-        "$SCRIPT" --prepare "$release" 2>"$TMPDIR/prep.log" || { cat "$TMPDIR/prep.log" >&2; return 1; }
+        "$SCRIPT" --stage "$release" 2>"$TMPDIR/prep.log" || { cat "$TMPDIR/prep.log" >&2; return 1; }
         manifest="$release/images.json" catalog="$TMPDIR/catalog"
         cp -r features "$TMPDIR/features"
         [[ $(crane digest "$cli:latest") == "$C" ]]
@@ -327,6 +339,15 @@ EOF
         The status should be failure
         The output should include "Extracted"
         The stderr should include "Unpinned create-trusted-artifact"
+      End
+
+      It "refuses acceptance when a Golden image is unreachable"
+        export MOCK_GOLDEN_RPM_INACCESSIBLE=1
+        When run bind
+        The status should be failure
+        The stderr should include "Acceptance cannot fetch"
+        The stderr should include "golden-rpm/golden-rpm:latest"
+        The path "$catalog" should not be exist
       End
 
       Describe "missing StepAction revisions"
@@ -435,7 +456,7 @@ EOF
 
     It "does not expose a release manifest if the retention push fails"
       export FAIL_PUSH=1
-      When run script "$SCRIPT" --prepare "$release"
+      When run script "$SCRIPT" --stage "$release"
       The status should be failure
       The stderr should include "resolving"
       The path "$release/images.json" should not be exist
@@ -449,18 +470,18 @@ EOF
       End
       It "leaves no release manifest on read-back failure: $2"
         export RETENTION_DIGEST=$1
-        When run script "$SCRIPT" --prepare "$release"
+        When run script "$SCRIPT" --stage "$release"
         The status should be failure
         The stderr should include "$2"
         The path "$REG/tag" should be file
-        The contents of file "$CRANE_LOG" should include "digest $bundle:run-"
+        The contents of file "$CRANE_LOG" should include "digest $bundle:rc-"
         The path "$release/images.json" should not be exist
       End
     End
 
     It "stops before the push when the Git StepAction cannot be pinned"
       yq -i '(.spec.steps[].ref.params[]? | select(.name == "revision").value) = "missing-branch"' "$REG/raw/verify-conforma-konflux-ta.yaml"
-      When run script "$SCRIPT" --prepare "$release"
+      When run script "$SCRIPT" --stage "$release"
       The status should be failure
       The stderr should include "Cannot resolve create-trusted-artifact revision missing-branch in"
       The stderr should include "verify-conforma-konflux-ta.yaml"
@@ -470,7 +491,7 @@ EOF
 
     It "refuses to overwrite an existing release directory"
       mkdir "$release"
-      When run script "$SCRIPT" --prepare "$release"
+      When run script "$SCRIPT" --stage "$release"
       The status should be failure
       The stderr should include "$release"
       The path "$REG/tag" should not be exist
@@ -479,7 +500,7 @@ EOF
 
   It "keeps the generated release artifacts when policy comparison fails"
     export MOCK_CONTAINER_MODE="fail"
-    When run script "$SCRIPT" "${TMPDIR}/failed-release"
+    When run script "$SCRIPT" --dry-run "${TMPDIR}/failed-release"
     The status should be failure
     The path "${TMPDIR}/failed-release/images.json" should be file
     The path "${TMPDIR}/failed-release/changelog.md" should be file
