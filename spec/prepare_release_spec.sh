@@ -58,7 +58,12 @@ case "${1:-}" in
       quay.io/conforma/tekton-task@"$S") files=("$REG/raw"/verify*.yaml) ;;
       quay.io/conforma/step-actions@"$T") files=("$REG/raw/attest.yaml") ;;
       quay.io/conforma/tekton-task@"$F") files=("$REG/pushed"/*.yaml) ;;
-      *) echo '{"annotations":{"org.opencontainers.image.revision":"1111111111111111111111111111111111111111"}}'; exit ;;
+      *) if [[ -f "$REG/revs/$2" ]]; then
+           jq -cn --arg r "$(cat "$REG/revs/$2")" '{annotations:{"org.opencontainers.image.revision":$r}}'
+         else
+           echo '{"annotations":{"org.opencontainers.image.revision":"1111111111111111111111111111111111111111"}}'
+         fi
+         exit ;;
     esac
     for file in "${files[@]}"; do
       yq -o=json '.' "$file" | jq -c --arg blob "${file#"$REG/"}" '{digest:$blob, annotations:{
@@ -81,6 +86,10 @@ EOF
 set -euo pipefail
 if [[ $1 == ls-remote && ${*: -2} == 'https://github.com/konflux-ci/release-service-catalog refs/heads/development' ]]; then
   printf '%s\trefs/heads/development\n' "$SHA"
+elif [[ $1 == clone && ${*: -2} == 'https://github.com/conforma/policy.git '* && -n "${POLICY_FIXTURE:-}" ]]; then
+  exec /usr/bin/git clone --bare --quiet "${POLICY_FIXTURE}" "${*: -1}"
+elif [[ $1 == -C ]]; then
+  exec /usr/bin/git "$@"
 else
   echo "unexpected git command: $*" >&2
   exit 1
@@ -151,6 +160,43 @@ EOF
     The output should include "Preview only"
     The output should include "Candidate CLI: \`quay.io/conforma/cli@$B\`"
     The stderr should include "Done."
+  End
+
+  It "maps off-main revisions onto first-parent merge commits"
+    # Policy bundle revisions are tagged with the last commit that touched
+    # the bundle sources: for a PR merged with a merge commit that is the
+    # PR branch head, not the merge on main. Ranging over the raw revisions
+    # (release #292's policy#1976) hides the PR; the mapped range lists it.
+    FIX="${TMPDIR}/policy-fixture"
+    /usr/bin/git init -q "$FIX"
+    /usr/bin/git -C "$FIX" symbolic-ref HEAD refs/heads/main
+    gitcfg=(-c user.name=spec -c user.email=spec@test)
+    /usr/bin/git -C "$FIX" "${gitcfg[@]}" commit -q --allow-empty -m "root of main"
+    base=$(/usr/bin/git -C "$FIX" rev-parse HEAD)
+    /usr/bin/git -C "$FIX" checkout -q -b pr-one
+    /usr/bin/git -C "$FIX" "${gitcfg[@]}" commit -q --allow-empty -m "content of PR 1"
+    one=$(/usr/bin/git -C "$FIX" rev-parse HEAD)
+    /usr/bin/git -C "$FIX" checkout -q main
+    /usr/bin/git -C "$FIX" "${gitcfg[@]}" merge -q --no-ff -m "Merge pull request #1 from someone/pr-one" pr-one
+    /usr/bin/git -C "$FIX" checkout -q -b pr-two
+    /usr/bin/git -C "$FIX" "${gitcfg[@]}" commit -q --allow-empty -m "content of PR 2"
+    two=$(/usr/bin/git -C "$FIX" rev-parse HEAD)
+    /usr/bin/git -C "$FIX" checkout -q main
+    /usr/bin/git -C "$FIX" "${gitcfg[@]}" merge -q --no-ff -m "Merge pull request #2 from someone/pr-two" pr-two
+    export POLICY_FIXTURE="$FIX"
+
+    mkdir -p "$REG/revs/quay.io/conforma"
+    printf '%s\n' "$base" > "$REG/revs/quay.io/conforma/release-policy:konflux"
+    printf '%s\n' "$one" > "$REG/revs/quay.io/conforma/release-policy@$P"
+
+    printf '#!/usr/bin/env bash\necho "PR $3"\n' > "${MOCK_BIN}/gh"
+    chmod +x "${MOCK_BIN}/gh"
+
+    When run script "$SCRIPT" --dry-run "${TMPDIR}/release"
+    The status should be success
+    The contents of file "${TMPDIR}/release/changelog.md" should include "[#1](https://github.com/conforma/policy/pull/1) — PR 1"
+    The contents of file "${TMPDIR}/release/changelog.md" should not include "pull/2"
+    The stderr should include "is off the main chain"
   End
 
   It "prints usage when run without a mode"

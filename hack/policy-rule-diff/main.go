@@ -282,7 +282,19 @@ func parseRegoRules(content string) map[string]*rule {
 					meta.effectiveOn = strings.TrimSpace(m[len("effective_on:"):])
 					inCollections, inSolution, inFailureMsg = false, false, false
 				case inCustom && strings.HasPrefix(m, "collections:"):
-					inCollections = true
+					val := strings.TrimSpace(m[len("collections:"):])
+					if strings.HasPrefix(val, "[") && strings.HasSuffix(val, "]") {
+						// Flow style: collections: [a, b, c]
+						for _, c := range strings.Split(strings.Trim(val, "[]"), ",") {
+							if c = strings.Trim(strings.TrimSpace(c), "\"'"); c != "" {
+								meta.collections = append(meta.collections, c)
+							}
+						}
+						inCollections = false
+					} else {
+						// Block style: entries follow as "- item" lines.
+						inCollections = true
+					}
 					inSolution, inFailureMsg = false, false
 				case inCustom && inCollections && strings.HasPrefix(m, "- "):
 					meta.collections = append(meta.collections, strings.TrimSpace(m[2:]))

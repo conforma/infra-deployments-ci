@@ -118,6 +118,37 @@ get_revision() {
     echo "$revision"
 }
 
+# main_chain_commit maps a revision onto the default branch's first-parent
+# chain. Image revisions can point at commits only reachable through a
+# merge commit's second parent: policy bundles are tagged with the last
+# commit that touched their source dirs, which for a PR merged with a merge
+# commit is the PR branch head, not the merge on main. Using such a revision
+# as a range endpoint slices through a PR's merge and hides it from the
+# changelog, so walk each revision up to the merge commit that brought it
+# into the main chain. A revision already on the chain, or not reachable
+# from it at all, is returned as-is (resolved to a full SHA when possible).
+main_chain_commit() {
+    local clone_dir="$1" rev="$2"
+    local full mapped parent
+    full=$(git -C "$clone_dir" rev-parse --verify --quiet "${rev}^{commit}") || { echo "$rev"; return; }
+    # First commit on the first-parent chain that contains $full.
+    if ! mapped=$(git -C "$clone_dir" rev-list --first-parent --ancestry-path "${full}..HEAD" 2>/dev/null | tail -1); then
+        echo "$full"
+        return
+    fi
+    if [[ -z "$mapped" ]]; then
+        # Not an ancestor of HEAD: keep the raw revision.
+        echo "$full"
+        return
+    fi
+    parent=$(git -C "$clone_dir" rev-parse --quiet --verify "${mapped}^")
+    if [[ "$parent" == "$full" ]]; then
+        echo "$full"   # already on the first-parent chain
+    else
+        echo "$mapped"  # branch commit; $mapped is the merge that brought it in
+    fi
+}
+
 # get_merge_commits clones a repo and returns merge commits between two SHAs.
 # Output: one line per merge commit in format "PR_NUMBER|COMMIT_SHA"
 get_merge_commits() {
@@ -125,12 +156,22 @@ get_merge_commits() {
     local from_sha="$2"
     local to_sha="$3"
     local clone_dir="${TMPDIR_BASE}/${github_repo##*/}"
+    local from_main to_main
 
     echo "  cloning ${github_repo}..." >&2
     git clone --bare --filter=blob:none --quiet \
         "https://github.com/${github_repo}.git" "$clone_dir" 2>/dev/null
 
-    git -C "$clone_dir" log --merges --oneline "${from_sha}..${to_sha}" 2>/dev/null | \
+    from_main=$(main_chain_commit "$clone_dir" "$from_sha")
+    to_main=$(main_chain_commit "$clone_dir" "$to_sha")
+    if [[ "$from_main" != "$from_sha"* ]]; then
+        echo "  $from_sha is off the main chain; using $from_main" >&2
+    fi
+    if [[ "$to_main" != "$to_sha"* ]]; then
+        echo "  $to_sha is off the main chain; using $to_main" >&2
+    fi
+
+    git -C "$clone_dir" log --merges --oneline "${from_main}..${to_main}" 2>/dev/null | \
         while IFS= read -r line; do
             local pr_num
             pr_num=$(echo "$line" | grep -oE '#[0-9]+' | head -1 | tr -d '#')
