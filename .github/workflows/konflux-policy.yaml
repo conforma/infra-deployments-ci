@@ -83,7 +83,7 @@ jobs:
       uses: imjasonh/setup-crane@feee3b6bb0d4c68370f256a4502498c9227e5c6b # v0.7
 
     - name: Install yq
-      uses: mikefarah/yq@f2944b823f84906a127dbd29e4c2a3e60c4e550e # v4.54.3
+      uses: mikefarah/yq@c445872bc57a912fb752f753abb620fd249f8f09 # v4.55.1
 
     - name: Install kind
       uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
